@@ -21,7 +21,11 @@ if platform.system() == "Windows":
     raise SystemError("The mount submodule is not compatible with Windows.")
 
 from gi.repository import Gio, GObject  # type: ignore
-
+try:
+    from gi.repository import GLib  # type: ignore
+except Exception as ex:
+    print("No GLib in gi.repository (falling back to GObject Mainloop)")
+    GLib = None
 
 # VOLUME_NAME = 'TrekStor'
 # VOLUME_UUID = '3d9d84c9-460d-4047-8e6f-1013df72acd0'
@@ -53,7 +57,18 @@ def mount(volume_name):
     # print(dir(vm))
     # print(vm.get_mount_for_uuid(VOLUME_UUID))
     # print(vm.get_volume_for_uuid(VOLUME_UUID))
-    loop = GObject.MainLoop()
+
+    if GLib is not None:
+        try:
+            loop = GLib.MainLoop()
+        except Exception as ex:
+            loop = None
+        if loop is None:
+            error("No GLib.MainLoop, falling back to deprecated GObject.MainLoop...")
+            loop = GObject.MainLoop()
+    else:
+        error("No GLib, falling back to deprecated GObject.MainLoop...")
+        loop = GObject.MainLoop()
     found = False
     for v in vm.get_volumes():
         name = v.get_name()
