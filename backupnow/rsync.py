@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 from logging import getLogger
@@ -184,74 +185,25 @@ class RSync:
         # FIXME: ^ Test self.rsync_path with spaces.
         # shell = platform.system() != "Windows"
         shell = True
-        proc = subprocess.Popen(
+        self._reset()
+        # The dry run only prints statistics. Collect both streams before
+        # deciding whether it is safe to start the transfer.
+        with subprocess.Popen(
             cmd,
             cwd=working_dir,
             env=my_env,
             shell=shell,
-            stdin=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-        )
-        code = None
-        total_files = -1
+            stderr=subprocess.PIPE,
+        ) as proc:
+            stats, diagnostics = proc.communicate()
+        self._report_diagnostics(diagnostics, proc.returncode)
+        if proc.returncode:
+            return proc.returncode
 
-        # output, err = proc.communicate()
-        # ^ "...since communicate closes the stdout and stdin and
-        # stderr, you can not read or write after you called
-        # communicate" -<https://stackoverflow.com/a/16769956/4541104>
-        # Therefore:
-        self.error_str = ""
-        while True:
-            output = None
-            error = None
-            if proc.stdout:
-                output = proc.stdout.readline().decode('utf-8')
-            if proc.stderr:
-                error = proc.stderr.readline().decode('utf-8')
-            # if output is not None:
-            #     echo0("dry_run output: '''{}'''"
-            #           "".format(output.decode('utf-8')))'
-            if error:
-                self.error_str += error
-                echo0("dry_run error: '''{}'''"
-                      "".format(self.error_str))
-                if "is not recognized as" in error:
-                    raise FileNotFoundError("rsync")
-                else:
-                    raise NotImplementedError("unknown error: {}".format(error))
-                # If rsync was not found, Windows shows (literally 2 lines):
-                # 'rsync' is not recognized as an internal or external command,
-                # operable program or batch file.
-
-            mn = re.findall(r'Number of files: (\d+)', output)  # type: ignore
-            if mn:
-                total_files = int(mn[0])
-                echo0("total_files={}".format(total_files))
-            else:
-                if output:
-                    echo0("Unknown output=\"{}\"".format(output))
-                pass
-                # echo0("Number of files: not found (mn={}) in output={}"
-                #       .format(mn, output))
-                # total_files = -1
-
-            code = proc.returncode
-            if proc.returncode is None:
-                code = proc.poll()
-            if code is not None:
-                if code != 0:
-                    # output, err = proc.communicate()
-                    # ^ this would return b'', None
-                    echo0("Returning {} after undetected output={}, error={}."
-                          .format(code, output, error))
-                    return code
-                break
-            # else:
-            #     echo0("There was no return code but output was blank.")
-            #     return -3
-        # if None, the process hasn't terminated yet.
-        del code
-
+        match = re.search(rb'Number of files: ([\d,]+)', stats)
+        total_files = int(match.group(1).replace(b',', b'')) if match else -1
         echo0('Number of files: ' + str(total_files))
 
         cmd = (shlex_quote(self.rsync_path)
@@ -259,72 +211,56 @@ class RSync:
         # ^ must add sep to src so rsync doesn't create extra sub-subfolder!
         echo0('\n\n========\nLive run ({}):'.format(cmd))
 
-        proc = subprocess.Popen(
-            cmd,
-            shell=shell,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        self._reset()
-        while True:
-            output = proc.stdout.readline().decode('utf-8')
-            error = proc.stderr.readline().decode('utf-8')
-            sizeFlagI = -1
+        # A diagnostic isn't necessarily a failure. Keep stderr separate
+        # without blocking progress while waiting for a line on either pipe.
+        with tempfile.TemporaryFile() as stderr_file:
+            with subprocess.Popen(
+                cmd,
+                shell=shell,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+            ) as proc:
+                for line in proc.stdout:
+                    self._read_progress(line.decode('utf-8', 'replace'),
+                                        total_files)
+            # Even to-check=0 can be followed by a transfer error.
+            stderr_file.seek(0)
+            self._report_diagnostics(stderr_file.read(), proc.returncode)
+        return proc.returncode
 
-            if error:
-                self.error_str += error
-                if 'skipping non-regular file' in error:
-                    pass
-                else:
-                    self.changed(
-                        None,
-                        error="{}".format(error.strip())
-                    )
-                    return -1
+    def _report_diagnostics(self, diagnostics, code):
+        if not diagnostics:
+            return
+        message = diagnostics.decode('utf-8', 'replace')
+        if code:
+            self.error_str = message
+            self.changed(None, error=message.strip())
+        else:
+            self.changed(None, message=message.strip())
 
-            if output is None:
-                return -2
-
-            sizeFlagI = output.find(RSync._TOTAL_SIZE_FLAG)
-            if sizeFlagI >= 0:
-                sizeStartI = sizeFlagI + len(RSync._TOTAL_SIZE_FLAG)
-                sizeEndI = output.find(" ", sizeStartI)
-                if sizeEndI >= 0:
-                    sizeStr = output[sizeStartI:sizeEndI].strip()
-                    sizeStr = sizeStr.replace(",", "")
-                    self.totalSize = float(int(sizeStr))
-                    echo0("self.totalSize: {}"
-                          "".format(self.totalSize))
-            elif output.startswith("sent"):
-                continue
-            elif 'to-check' in output:
-                m = re.findall(r'to-check=(\d+)/(\d+)', output)
-                # progress = \
-                #     (100 * (int(m[0][1]) - int(m[0][0]))) / total_files
-                self.progress = ((int(m[0][1]) - int(m[0][0]))) / total_files
+    def _read_progress(self, output, total_files):
+        if output.startswith('skipping non-regular file'):
+            self.changed(None, message=output.strip())
+            return
+        sizeFlagI = output.find(RSync._TOTAL_SIZE_FLAG)
+        if sizeFlagI >= 0:
+            sizeStartI = sizeFlagI + len(RSync._TOTAL_SIZE_FLAG)
+            sizeEndI = output.find(" ", sizeStartI)
+            if sizeEndI >= 0:
+                sizeStr = output[sizeStartI:sizeEndI].strip()
+                sizeStr = sizeStr.replace(",", "")
+                self.totalSize = float(int(sizeStr))
+                echo0("self.totalSize: {}".format(self.totalSize))
+        elif output.startswith("sent"):
+            return
+        elif 'to-check' in output or 'to-chk' in output:
+            match = re.search(r'(?:to-check|to-chk)=(\d+)/(\d+)', output)
+            if match and total_files > 0:
+                remaining, count = map(int, match.groups())
+                self.progress = (count - remaining) / total_files
                 self.changed(self.progress)
-                # sys.stdout.write('\rDone: ' + str(self.progress) + '%')
-                # sys.stdout.flush()
-                if int(m[0][0]) == 0:
-                    break
-            elif 'sending incremental file list' in output:
-                self.progress = 0.0
-            elif len(output.strip()) == 0:
-                code = proc.returncode
-                if proc.returncode is None:
-                    code = proc.poll()
-                if code is not None:
-                    if code == 0:
-                        # ^ 0 is good
-                        return 0
-                    else:
-                        return code
-                else:
-                    echo0("There was no return code but output was blank.")
-                    break
-                # if None, the process hasn't terminated yet.
-            else:
-                print("unknown output: '''{}'''".format(output))
-
-        return 0
+        elif 'sending incremental file list' in output:
+            self.progress = 0.0
+        elif output.strip():
+            print("unknown output: '''{}'''".format(output))
